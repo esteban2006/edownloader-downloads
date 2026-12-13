@@ -1,0 +1,111 @@
+name: Edownloader installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      draft_release_tag:
+        description: "Existing draft release tag for installer uploads"
+        type: string
+        required: true
+      platform:
+        description: "Platform to build"
+        type: choice
+        options: [all, windows, macos, linux]
+        default: all
+
+permissions:
+  contents: write
+
+jobs:
+  installers:
+    if: github.actor == 'esteban2006' && github.ref_name == github.event.repository.default_branch
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.platform == 'windows' && '["windows"]' || inputs.platform == 'macos' && '["macos-arm64", "macos-x64"]' || inputs.platform == 'linux' && '["linux"]' || '["windows", "macos-arm64", "macos-x64", "linux"]') }}
+    runs-on: ${{ matrix.platform == 'windows' && 'windows-2025' || matrix.platform == 'macos-arm64' && 'macos-15' || matrix.platform == 'macos-x64' && 'macos-15-intel' || 'ubuntu-24.04' }}
+    defaults:
+      run:
+        working-directory: personal/Edownloader
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Unpack private build input
+        working-directory: .
+        shell: bash
+        env:
+          BUILD_INPUT: ${{ secrets.EDOWNLOADER_BUILD_INPUT }}
+        run: |
+          python - <<'PYTHON'
+          import base64
+          import io
+          import os
+          import zipfile
+
+          with zipfile.ZipFile(io.BytesIO(base64.b64decode(os.environ["BUILD_INPUT"], validate=True))) as source:
+              for entry in source.namelist():
+                  if not entry.startswith(("personal/", "personal/Edownloader/")) or ".." in entry.split("/"):
+                      raise ValueError("Unexpected entry in build input")
+                  if not entry.endswith("/") and not entry.startswith("personal/Edownloader/"):
+                      raise ValueError("Unexpected file in build input")
+              source.extractall()
+          PYTHON
+      - name: Stage download tools
+        run: python packaging/prepare-tools.py
+      - name: Freeze Windows or macOS app
+        if: runner.os != 'Linux'
+        run: |
+          python -m pip install -r packaging/requirements.txt "pyinstaller>=6.12,<7"
+          python -m PyInstaller --noconfirm youtube_downloader.spec
+      - name: Build and smoke-test Windows setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) {
+            choco install innosetup --version=6.5.4 --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $iscc packaging/windows.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $target = Join-Path $env:RUNNER_TEMP Edownloader
+          $setup = Start-Process dist/installers/Edownloader-Windows-x64-Setup.exe -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /DIR=`"$target`"" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { exit $setup.ExitCode }
+          if (!(Test-Path "$target/Edownloader.exe")) { throw "Executable missing from installation" }
+          & "$target/_internal/tools/deno.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$target/_internal/tools/ffprobe.exe" -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build macOS drag-to-Applications disk image
+        if: runner.os == 'macOS'
+        run: |
+          codesign --verify --deep --strict dist/Edownloader.app
+          dist/Edownloader.app/Contents/Frameworks/tools/deno --version
+          dist/Edownloader.app/Contents/Frameworks/tools/ffprobe -version
+          mkdir -p dist/dmg dist/installers
+          ditto dist/Edownloader.app dist/dmg/Edownloader.app
+          ln -s /Applications dist/dmg/Applications
+          arch=arm64
+          if [[ "$(uname -m)" == x86_64 ]]; then arch=x64; fi
+          artifact="Edownloader-macOS-$arch"
+          hdiutil create -volname Edownloader -srcfolder dist/dmg -format UDZO "dist/installers/$artifact.dmg"
+          hdiutil verify "dist/installers/$artifact.dmg"
+      - name: Build and inspect Ubuntu package
+        if: runner.os == 'Linux'
+        run: |
+          sh packaging/linux.sh
+          dpkg-deb --info dist/installers/Edownloader-Linux-amd64.deb
+      - name: Upload installer to draft release
+        if: inputs.draft_release_tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_RELEASE_TAG: ${{ inputs.draft_release_tag }}
+        run: |
+          if [[ "$(gh release view --repo "$GITHUB_REPOSITORY" "$DRAFT_RELEASE_TAG" --json isDraft --jq .isDraft)" != true ]]; then
+            echo "::error::The requested GitHub release must exist and be a draft."
+            exit 1
+          fi
+          gh release upload --repo "$GITHUB_REPOSITORY" "$DRAFT_RELEASE_TAG" dist/installers/*
